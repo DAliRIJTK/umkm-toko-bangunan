@@ -10,7 +10,7 @@ import {
   validatePaymentAmount,
   validateReturnLine,
 } from "../domain/materialDomain.mjs";
-import { hashPin } from "../domain/security.mjs";
+import { hashPin, normalizeDigits } from "../domain/security.mjs";
 import { buildSeedPayload } from "./seedData.mjs";
 
 export function getMongoSchemaValidators() {
@@ -295,11 +295,17 @@ export class MongoStore {
           (fulfillmentMode === "AMBIL_LANGSUNG" ? "Ambil di Toko" : contractor?.projectArea || "")
       ).trim();
 
-      if (!customerName || !customerPhone) {
-        throw new DomainError("Nama dan nomor HP pelanggan wajib diisi.");
+      if (!customerName || normalizeDigits(customerPhone).length < 6) {
+        throw new DomainError("Nama pelanggan dan nomor HP valid (minimal 6 digit angka) wajib diisi.");
+      }
+      if (fulfillmentMode === "KIRIM_PROYEK" && !deliveryAddress) {
+        throw new DomainError("Alamat kirim proyek wajib diisi.");
       }
       const initialPaidIdr =
         paymentPlan === "TUNAI_LUNAS" ? totalIdr : Math.round(Number(payload.initialPaidIdr || 0));
+      if (!Number.isInteger(initialPaidIdr) || initialPaidIdr < 0 || initialPaidIdr > totalIdr) {
+        throw new DomainError("Nominal pembayaran awal tidak valid.");
+      }
       if (paymentPlan === "DP_PROYEK") {
         const minDp = Math.ceil((totalIdr * settings.minDpPercent) / 100);
         if (initialPaidIdr < minDp) {
@@ -307,8 +313,10 @@ export class MongoStore {
         }
       }
       const remainingIdr = totalIdr - initialPaidIdr;
-      if (remainingIdr > 0) {
-        if (!contractor) throw new DomainError("Nota bon wajib memilih akun Mandor.");
+      if (paymentPlan === "BON_MANDOR" && remainingIdr > 0 && !contractor) {
+        throw new DomainError("Skema Bon Mandor dengan sisa tagihan wajib memilih akun Mandor.");
+      }
+      if (contractor && remainingIdr > 0) {
         validateCreditLimit({ contractor, unpaidIdr: remainingIdr });
       }
 
@@ -725,8 +733,8 @@ export class MongoStore {
       const phone = String(payload.phone || "").trim();
       const projectArea = String(payload.projectArea || "").trim();
       const creditLimitIdr = Number(payload.creditLimitIdr);
-      if (!name || !phone || !projectArea || !Number.isInteger(creditLimitIdr) || creditLimitIdr < 0) {
-        throw new DomainError("Data mandor tidak valid.");
+      if (!name || normalizeDigits(phone).length < 6 || !projectArea || !Number.isInteger(creditLimitIdr) || creditLimitIdr < 0) {
+        throw new DomainError("Data mandor tidak valid (nama, HP min 6 digit, area proyek, plafon wajib benar).");
       }
       if (payload.id) {
         await this.db.collection("contractors").updateOne(

@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
 import { formatIdr, formatQty } from "../lib/format";
 import type {
@@ -50,6 +50,24 @@ export function KasirView({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastCreated, setLastCreated] = useState<Order | null>(null);
+
+  useEffect(() => {
+    if (!selectedMaterialId && materials[0]) {
+      setSelectedMaterialId(String(materials[0].id));
+    }
+  }, [materials, selectedMaterialId]);
+
+  useEffect(() => {
+    if (!contractorId && paymentPlan === "BON_MANDOR" && contractors[0]) {
+      setContractorId(String(contractors[0].id));
+    }
+  }, [contractors, contractorId, paymentPlan]);
+
+  useEffect(() => {
+    if (initialCart.length > 0) {
+      setCart(initialCart);
+    }
+  }, [initialCart]);
 
   const materialMap = useMemo(
     () => new Map(materials.map((m) => [m.id, m])),

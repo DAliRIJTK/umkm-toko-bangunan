@@ -12,7 +12,7 @@ import {
   validatePaymentAmount,
   validateReturnLine,
 } from "../domain/materialDomain.mjs";
-import { hashPin } from "../domain/security.mjs";
+import { hashPin, normalizeDigits } from "../domain/security.mjs";
 import { buildSeedPayload } from "./seedData.mjs";
 
 const SCHEMA_SQL = `
@@ -640,8 +640,8 @@ export class SqliteStore {
           (fulfillmentMode === "AMBIL_LANGSUNG" ? "Ambil di Toko" : contractor?.projectArea || "")
       ).trim();
 
-      if (!customerName || !customerPhone) {
-        throw new DomainError("Nama dan nomor HP pelanggan wajib diisi.");
+      if (!customerName || normalizeDigits(customerPhone).length < 6) {
+        throw new DomainError("Nama pelanggan dan nomor HP valid (minimal 6 digit angka) wajib diisi.");
       }
       if (fulfillmentMode === "KIRIM_PROYEK" && !deliveryAddress) {
         throw new DomainError("Alamat kirim proyek wajib diisi.");
@@ -666,12 +666,12 @@ export class SqliteStore {
       }
 
       const remainingIdr = totalIdr - initialPaidIdr;
-      if (remainingIdr > 0) {
-        if (!contractor) {
-          throw new DomainError(
-            "Nota dengan sisa tagihan / bon wajib ditautkan ke akun Mandor berplafon."
-          );
-        }
+      if (paymentPlan === "BON_MANDOR" && remainingIdr > 0 && !contractor) {
+        throw new DomainError(
+          "Skema Bon Mandor dengan sisa tagihan wajib ditautkan ke akun Mandor berplafon."
+        );
+      }
+      if (contractor && remainingIdr > 0) {
         validateCreditLimit({ contractor, unpaidIdr: remainingIdr });
       }
 
@@ -1216,8 +1216,8 @@ export class SqliteStore {
       const phone = String(payload.phone || "").trim();
       const projectArea = String(payload.projectArea || "").trim();
       const creditLimitIdr = Number(payload.creditLimitIdr);
-      if (!name || !phone || !projectArea) {
-        throw new DomainError("Nama, nomor HP, dan area proyek mandor wajib diisi.");
+      if (!name || normalizeDigits(phone).length < 6 || !projectArea) {
+        throw new DomainError("Nama, nomor HP valid (min 6 digit), dan area proyek mandor wajib diisi.");
       }
       if (!Number.isInteger(creditLimitIdr) || creditLimitIdr < 0) {
         throw new DomainError("Plafon kredit harus berupa bilangan bulat >= Rp 0.");
