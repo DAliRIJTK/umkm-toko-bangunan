@@ -263,11 +263,11 @@ export function KasirView({
                   id="kasir-material"
                   value={selectedMaterialId}
                   onChange={(e) => setSelectedMaterialId(e.target.value)}
-                  className="mt-1 min-h-[44px] w-full rounded-lg border border-[#CBD5E1] bg-white px-3 text-sm text-[#0F172A]"
+                  className="mt-1 min-h-[44px] w-full rounded-lg border border-[#CBD5E1] bg-white px-3 pr-8 text-base text-[#0F172A] sm:text-sm"
                 >
                   {materials.map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.name} (Tersedia {m.stockAvailable} {m.baseUnit} · {formatIdr(m.retailPriceIdr)})
+                      {m.name} · {m.stockAvailable} {m.baseUnit} ({formatIdr(m.retailPriceIdr)})
                     </option>
                   ))}
                 </select>

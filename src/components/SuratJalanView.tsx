@@ -203,6 +203,11 @@ export function SuratJalanView({ orders, initialOrderId, onRefresh }: SuratJalan
     ? activeOrder.items.filter((i) => i.isReturnable && i.deliveredQty - i.returnedQty > 0)
     : [];
 
+  const showPaymentForm =
+    activeOrder && activeOrder.remainingIdr > 0 && activeOrder.status !== "DIBATALKAN";
+  const showReturnForm =
+    activeOrder && returnableOptions.length > 0 && activeOrder.status !== "DIBATALKAN";
+
   return (
     <section className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -259,7 +264,12 @@ export function SuratJalanView({ orders, initialOrderId, onRefresh }: SuratJalan
             filteredOrders.map((ord) => {
               const badge = STATUS_META[ord.status];
               const isSelected = activeOrder?.id === ord.id;
-              return (
+              const showPaymentForm =
+    activeOrder && activeOrder.remainingIdr > 0 && activeOrder.status !== "DIBATALKAN";
+  const showReturnForm =
+    activeOrder && returnableOptions.length > 0 && activeOrder.status !== "DIBATALKAN";
+
+  return (
                 <button
                   key={ord.id}
                   type="button"
@@ -483,8 +493,9 @@ export function SuratJalanView({ orders, initialOrderId, onRefresh }: SuratJalan
                 </div>
               )}
 
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                {activeOrder.remainingIdr > 0 && activeOrder.status !== "DIBATALKAN" && (
+              {(showPaymentForm || showReturnForm) && (
+                <div className={`grid grid-cols-1 gap-4 ${showPaymentForm && showReturnForm ? "md:grid-cols-2" : ""}`}>
+                  {showPaymentForm && (
                   <form onSubmit={handlePaymentSubmit} className="space-y-3 rounded-xl border border-[#E6E8EA] bg-white p-4">
                     <h3 className="text-sm font-bold text-[#0F172A]">Catat Cicilan / Pelunasan</h3>
                     <div>
@@ -538,7 +549,7 @@ export function SuratJalanView({ orders, initialOrderId, onRefresh }: SuratJalan
                   </form>
                 )}
 
-                {returnableOptions.length > 0 && activeOrder.status !== "DIBATALKAN" && (
+                {showReturnForm && (
                   <form onSubmit={handleReturnSubmit} className="space-y-3 rounded-xl border border-[#E6E8EA] bg-white p-4">
                     <h3 className="text-sm font-bold text-[#0F172A]">Retur Sisa Material Proyek</h3>
                     <div>
@@ -549,7 +560,7 @@ export function SuratJalanView({ orders, initialOrderId, onRefresh }: SuratJalan
                         id="ret-item"
                         value={returnItemId}
                         onChange={(e) => setReturnItemId(e.target.value)}
-                        className="mt-1 min-h-[44px] w-full rounded-lg border border-[#CBD5E1] px-3 text-sm"
+                        className="mt-1 min-h-[44px] w-full rounded-lg border border-[#CBD5E1] px-3 pr-8 text-base sm:text-sm"
                       >
                         {returnableOptions.map((it) => (
                           <option key={it.id} value={it.id}>
@@ -569,7 +580,7 @@ export function SuratJalanView({ orders, initialOrderId, onRefresh }: SuratJalan
                         min="0.5"
                         value={returnQtyStr}
                         onChange={(e) => setReturnQtyStr(e.target.value)}
-                        className="mt-1 min-h-[44px] w-full rounded-lg border border-[#CBD5E1] px-3 text-sm tabular-nums"
+                        className="mt-1 min-h-[44px] w-full rounded-lg border border-[#CBD5E1] px-3 text-base tabular-nums sm:text-sm"
                       />
                     </div>
                     <div>
@@ -581,7 +592,7 @@ export function SuratJalanView({ orders, initialOrderId, onRefresh }: SuratJalan
                         type="text"
                         value={returnNote}
                         onChange={(e) => setReturnNote(e.target.value)}
-                        className="mt-1 min-h-[44px] w-full rounded-lg border border-[#CBD5E1] px-3 text-sm"
+                        className="mt-1 min-h-[44px] w-full rounded-lg border border-[#CBD5E1] px-3 text-base sm:text-sm"
                       />
                     </div>
                     <button
@@ -593,7 +604,8 @@ export function SuratJalanView({ orders, initialOrderId, onRefresh }: SuratJalan
                     </button>
                   </form>
                 )}
-              </div>
+                </div>
+              )}
 
               {activeOrder.trips.length > 0 && (
                 <div className="rounded-xl border border-[#E6E8EA] bg-white p-4">
