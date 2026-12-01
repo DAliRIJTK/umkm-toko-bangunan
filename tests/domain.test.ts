@@ -132,7 +132,7 @@ describe("materialDomain pure rules", () => {
 
     expect(
       resolveOrderStatus({
-        items: [{ orderedQty: 60, deliveredQty: 55, returnedQty: 5 }],
+        items: [{ orderedQty: 60, deliveredQty: 60, returnedQty: 5 }],
         remainingIdr: 0,
       })
     ).toBe("SELESAI_LUNAS");

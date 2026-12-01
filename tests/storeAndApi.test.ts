@@ -247,7 +247,7 @@ describe("NotaBangun store & HTTP API end-to-end", () => {
         orderId,
         driverName: "Pak Tono",
         vehicleLabel: "Pikap L300",
-        items: [{ orderItemId: semenItem.id, shipQty: 8 }],
+        items: [{ orderItemId: semenItem.id, shipQty: 10 }],
       },
     });
     expect(trip2.status).toBe(201);
@@ -261,5 +261,24 @@ describe("NotaBangun store & HTTP API end-to-end", () => {
     expect(settle.status).toBe(201);
     expect(settle.json.order.status).toBe("SELESAI_LUNAS");
     expect(settle.json.order.remainingIdr).toBe(0);
+
+    const adminLogin = await req(srv.baseUrl, "/api/auth/login", {
+      method: "POST",
+      body: { role: "ADMIN", pin: "2468" },
+    });
+    const adminCookie = String(adminLogin.setCookie).split(";")[0];
+    const updContractor = await req(srv.baseUrl, "/api/admin/contractors", {
+      method: "POST",
+      cookie: adminCookie,
+      body: {
+        id: 2,
+        name: "Bang Agus",
+        phone: "081398765432",
+        projectArea: "Renovasi Ruko Melati",
+        creditLimitIdr: 8500000,
+      },
+    });
+    expect(updContractor.status).toBe(200);
+    expect(updContractor.json.contractor.creditLimitIdr).toBe(8500000);
   });
 });

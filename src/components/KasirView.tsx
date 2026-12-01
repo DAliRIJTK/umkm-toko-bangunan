@@ -47,6 +47,7 @@ export function KasirView({
   );
   const [addQtyStr, setAddQtyStr] = useState("1");
   const [cart, setCart] = useState<Array<{ materialId: number; qty: number }>>(() => initialCart);
+  const [cartError, setCartError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastCreated, setLastCreated] = useState<Order | null>(null);
@@ -58,10 +59,12 @@ export function KasirView({
   }, [materials, selectedMaterialId]);
 
   useEffect(() => {
-    if (!contractorId && paymentPlan === "BON_MANDOR" && contractors[0]) {
+    if (paymentPlan === "BON_MANDOR" && !contractorId && contractors[0]) {
       setContractorId(String(contractors[0].id));
+    } else if (paymentPlan !== "BON_MANDOR" && fulfillmentMode === "AMBIL_LANGSUNG") {
+      setContractorId("");
     }
-  }, [contractors, contractorId, paymentPlan]);
+  }, [contractors, contractorId, paymentPlan, fulfillmentMode]);
 
   useEffect(() => {
     if (initialCart.length > 0) {
@@ -111,28 +114,51 @@ export function KasirView({
     setFulfillmentMode(nextMode);
     if (nextMode === "AMBIL_LANGSUNG") {
       setPaymentPlan("TUNAI_LUNAS");
+      setContractorId("");
+    }
+  }
+
+  function handlePlanChange(nextPlan: PaymentPlan) {
+    setPaymentPlan(nextPlan);
+    if (nextPlan !== "BON_MANDOR") {
+      setContractorId("");
+    } else if (!contractorId && contractors[0]) {
+      setContractorId(String(contractors[0].id));
     }
   }
 
   function handleAddToCart() {
     setError(null);
+    setCartError(null);
     const matId = Number(selectedMaterialId);
     const qty = Number(addQtyStr);
     const mat = materialMap.get(matId);
     if (!mat) return;
     if (!Number.isFinite(qty) || qty <= 0) {
-      setError("Jumlah material harus lebih dari 0.");
+      setCartError("Jumlah material harus lebih dari 0.");
       return;
     }
     if (!mat.allowHalfUnit && !Number.isInteger(qty)) {
-      setError(`Material ${mat.name} wajib kelipatan bulat (${mat.baseUnit}).`);
+      setCartError(`Material ${mat.name} wajib kelipatan bulat (${mat.baseUnit}).`);
+      return;
+    }
+    if (mat.allowHalfUnit && Math.abs(qty * 2 - Math.round(qty * 2)) > 1e-6) {
+      setCartError(`Material curah ${mat.name} wajib kelipatan 0.5 (${mat.baseUnit}).`);
+      return;
+    }
+    const existingQty = cart.find((i) => i.materialId === matId)?.qty ?? 0;
+    const totalRequested = Number((existingQty + qty).toFixed(2));
+    if (totalRequested > mat.stockAvailable + 1e-6) {
+      setCartError(
+        `Stok tersedia ${mat.name} hanya ${formatQty(mat.stockAvailable, mat.baseUnit)}.`
+      );
       return;
     }
     setCart((prev) => {
       const existing = prev.find((i) => i.materialId === matId);
       if (existing) {
         return prev.map((i) =>
-          i.materialId === matId ? { ...i, qty: Number((i.qty + qty).toFixed(2)) } : i
+          i.materialId === matId ? { ...i, qty: totalRequested } : i
         );
       }
       return [...prev, { materialId: matId, qty }];
@@ -271,6 +297,11 @@ export function KasirView({
                 </button>
               </div>
             </div>
+            {cartError && (
+              <p role="alert" className="mt-2 text-xs font-semibold text-[#DC2626]">
+                {cartError}
+              </p>
+            )}
 
             <div className="mt-5">
               {pricedCart.rows.length === 0 ? (
@@ -357,7 +388,7 @@ export function KasirView({
                 id="kasir-plan"
                 value={paymentPlan}
                 disabled={fulfillmentMode === "AMBIL_LANGSUNG"}
-                onChange={(e) => setPaymentPlan(e.target.value as PaymentPlan)}
+                onChange={(e) => handlePlanChange(e.target.value as PaymentPlan)}
                 className="mt-1 min-h-[44px] w-full rounded-lg border border-[#CBD5E1] bg-white px-3 text-sm text-[#0F172A] disabled:bg-[#F2F3F4]"
               >
                 <option value="BON_MANDOR">Bon Mandor (Berplafon)</option>

@@ -3,17 +3,19 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   DomainError,
-  computeOrderPricing,
+  normalizeOpnameTarget,
   normalizeQty,
   resolveOrderStatus,
   roundQty,
-  validateCreditLimit,
   validateDeliveryLine,
+  validateOrderCreationInputs,
   validatePaymentAmount,
   validateReturnLine,
 } from "../domain/materialDomain.mjs";
 import { hashPin, normalizeDigits } from "../domain/security.mjs";
 import { buildSeedPayload } from "./seedData.mjs";
+
+const EPS = 1e-6;
 
 const SCHEMA_SQL = `
 PRAGMA foreign_keys = ON;
@@ -30,6 +32,8 @@ CREATE TABLE IF NOT EXISTS store_settings (
   staff_pin_hash TEXT NOT NULL,
   admin_pin_salt TEXT NOT NULL,
   admin_pin_hash TEXT NOT NULL,
+  failed_attempts_json TEXT NOT NULL DEFAULT '{}',
+  locked_until_json TEXT NOT NULL DEFAULT '{}',
   updated_at TEXT NOT NULL
 );
 
@@ -145,6 +149,8 @@ CREATE TABLE IF NOT EXISTS stock_ledgers (
 `;
 
 function mapMaterial(row) {
+  const stockPhysical = roundQty(row.stock_physical);
+  const stockReserved = roundQty(row.stock_reserved);
   return {
     id: row.id,
     sku: row.sku,
@@ -157,9 +163,9 @@ function mapMaterial(row) {
     retailPriceIdr: row.retail_price_idr,
     wholesaleMinQty: row.wholesale_min_qty,
     wholesalePriceIdr: row.wholesale_price_idr,
-    stockPhysical: Number(row.stock_physical),
-    stockReserved: Number(row.stock_reserved),
-    stockAvailable: roundQty(Number(row.stock_physical) - Number(row.stock_reserved)),
+    stockPhysical,
+    stockReserved,
+    stockAvailable: roundQty(Math.max(0, stockPhysical - stockReserved)),
     minAlertStock: Number(row.min_alert_stock),
     isActive: Boolean(row.is_active),
     updatedAt: row.updated_at,
@@ -182,6 +188,9 @@ function mapContractor(row) {
 }
 
 function mapOrderItem(row) {
+  const orderedQty = roundQty(row.ordered_qty);
+  const deliveredQty = roundQty(row.delivered_qty);
+  const returnedQty = roundQty(row.returned_qty);
   return {
     id: row.id,
     orderId: row.order_id,
@@ -190,12 +199,10 @@ function mapOrderItem(row) {
     materialName: row.material_name,
     baseUnit: row.base_unit,
     isReturnable: Boolean(row.is_returnable),
-    orderedQty: Number(row.ordered_qty),
-    deliveredQty: Number(row.delivered_qty),
-    returnedQty: Number(row.returned_qty),
-    remainingToDeliver: roundQty(
-      Number(row.ordered_qty) - Number(row.delivered_qty) - Number(row.returned_qty)
-    ),
+    orderedQty,
+    deliveredQty,
+    returnedQty,
+    remainingToDeliver: roundQty(Math.max(0, orderedQty - deliveredQty)),
     unitPriceIdr: row.unit_price_idr,
     appliedTier: row.applied_tier,
     subtotalIdr: row.subtotal_idr,
@@ -260,8 +267,8 @@ export class SqliteStore {
         .prepare(
           `INSERT INTO store_settings
           (id, store_name, whatsapp_number, address_area, min_dp_percent, session_epoch, session_secret,
-           staff_pin_salt, staff_pin_hash, admin_pin_salt, admin_pin_hash, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           staff_pin_salt, staff_pin_hash, admin_pin_salt, admin_pin_hash, failed_attempts_json, locked_until_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           s.id,
@@ -275,6 +282,8 @@ export class SqliteStore {
           s.staffPinHash,
           s.adminPinSalt,
           s.adminPinHash,
+          s.failedAttemptsJson,
+          s.lockedUntilJson,
           s.updatedAt
         );
 
@@ -287,22 +296,11 @@ export class SqliteStore {
       );
       for (const m of seed.materials) {
         insMat.run(
-          m.id,
-          m.sku,
-          m.name,
-          m.category,
-          m.baseUnit,
-          m.allowHalfUnit ? 1 : 0,
-          m.isReturnable ? 1 : 0,
-          m.coverageM2PerUnit,
-          m.retailPriceIdr,
-          m.wholesaleMinQty,
-          m.wholesalePriceIdr,
-          m.stockPhysical,
-          m.stockReserved,
-          m.minAlertStock,
-          m.isActive ? 1 : 0,
-          m.updatedAt
+          m.id, m.sku, m.name, m.category, m.baseUnit,
+          m.allowHalfUnit ? 1 : 0, m.isReturnable ? 1 : 0, m.coverageM2PerUnit,
+          m.retailPriceIdr, m.wholesaleMinQty, m.wholesalePriceIdr,
+          m.stockPhysical, m.stockReserved, m.minAlertStock,
+          m.isActive ? 1 : 0, m.updatedAt
         );
       }
 
@@ -313,15 +311,8 @@ export class SqliteStore {
       );
       for (const c of seed.contractors) {
         insCon.run(
-          c.id,
-          c.code,
-          c.name,
-          c.phone,
-          c.projectArea,
-          c.creditLimitIdr,
-          c.outstandingDebtIdr,
-          c.isActive ? 1 : 0,
-          c.updatedAt
+          c.id, c.code, c.name, c.phone, c.projectArea,
+          c.creditLimitIdr, c.outstandingDebtIdr, c.isActive ? 1 : 0, c.updatedAt
         );
       }
 
@@ -333,21 +324,9 @@ export class SqliteStore {
       );
       for (const o of seed.orders) {
         insOrd.run(
-          o.id,
-          o.orderCode,
-          o.fulfillmentMode,
-          o.paymentPlan,
-          o.contractorId,
-          o.customerName,
-          o.customerPhone,
-          o.deliveryAddress,
-          o.notes,
-          o.status,
-          o.totalIdr,
-          o.paidIdr,
-          o.remainingIdr,
-          o.createdAt,
-          o.updatedAt
+          o.id, o.orderCode, o.fulfillmentMode, o.paymentPlan, o.contractorId,
+          o.customerName, o.customerPhone, o.deliveryAddress, o.notes, o.status,
+          o.totalIdr, o.paidIdr, o.remainingIdr, o.createdAt, o.updatedAt
         );
       }
 
@@ -359,19 +338,9 @@ export class SqliteStore {
       );
       for (const it of seed.orderItems) {
         insItem.run(
-          it.id,
-          it.orderId,
-          it.materialId,
-          it.sku,
-          it.materialName,
-          it.baseUnit,
-          it.isReturnable ? 1 : 0,
-          it.orderedQty,
-          it.deliveredQty,
-          it.returnedQty,
-          it.unitPriceIdr,
-          it.appliedTier,
-          it.subtotalIdr
+          it.id, it.orderId, it.materialId, it.sku, it.materialName, it.baseUnit,
+          it.isReturnable ? 1 : 0, it.orderedQty, it.deliveredQty, it.returnedQty,
+          it.unitPriceIdr, it.appliedTier, it.subtotalIdr
         );
       }
 
@@ -382,14 +351,8 @@ export class SqliteStore {
       );
       for (const t of seed.deliveryTrips) {
         insTrip.run(
-          t.id,
-          t.tripCode,
-          t.orderId,
-          t.driverName,
-          t.vehicleLabel,
-          t.recipientName,
-          t.note,
-          t.dispatchedAt
+          t.id, t.tripCode, t.orderId, t.driverName, t.vehicleLabel,
+          t.recipientName, t.note, t.dispatchedAt
         );
       }
 
@@ -400,13 +363,7 @@ export class SqliteStore {
       );
       for (const ti of seed.deliveryTripItems) {
         insTripItem.run(
-          ti.id,
-          ti.tripId,
-          ti.orderItemId,
-          ti.materialId,
-          ti.materialName,
-          ti.baseUnit,
-          ti.shippedQty
+          ti.id, ti.tripId, ti.orderItemId, ti.materialId, ti.materialName, ti.baseUnit, ti.shippedQty
         );
       }
 
@@ -416,16 +373,7 @@ export class SqliteStore {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const p of seed.payments) {
-        insPay.run(
-          p.id,
-          p.orderId,
-          p.contractorId,
-          p.amountIdr,
-          p.method,
-          p.kind,
-          p.paidAt,
-          p.note
-        );
+        insPay.run(p.id, p.orderId, p.contractorId, p.amountIdr, p.method, p.kind, p.paidAt, p.note);
       }
 
       const insLedger = this.db.prepare(
@@ -435,16 +383,8 @@ export class SqliteStore {
       );
       for (const l of seed.stockLedgers) {
         insLedger.run(
-          l.id,
-          l.materialId,
-          l.orderId,
-          l.tripId,
-          l.deltaPhysical,
-          l.deltaReserved,
-          l.reason,
-          l.actorRole,
-          l.note,
-          l.createdAt
+          l.id, l.materialId, l.orderId, l.tripId, l.deltaPhysical,
+          l.deltaReserved, l.reason, l.actorRole, l.note, l.createdAt
         );
       }
     });
@@ -464,6 +404,8 @@ export class SqliteStore {
       staffPinHash: row.staff_pin_hash,
       adminPinSalt: row.admin_pin_salt,
       adminPinHash: row.admin_pin_hash,
+      failedAttemptsJson: row.failed_attempts_json,
+      lockedUntilJson: row.locked_until_json,
       updatedAt: row.updated_at,
     };
   }
@@ -512,7 +454,7 @@ export class SqliteStore {
           materialId: ti.material_id,
           materialName: ti.material_name,
           baseUnit: ti.base_unit,
-          shippedQty: Number(ti.shipped_qty),
+          shippedQty: roundQty(ti.shipped_qty),
         })),
     }));
     order.payments = this.db
@@ -566,8 +508,8 @@ export class SqliteStore {
       baseUnit: r.base_unit,
       orderId: r.order_id,
       tripId: r.trip_id,
-      deltaPhysical: Number(r.delta_physical),
-      deltaReserved: Number(r.delta_reserved),
+      deltaPhysical: roundQty(r.delta_physical),
+      deltaReserved: roundQty(r.delta_reserved),
       reason: r.reason,
       actorRole: r.actor_role,
       note: r.note,
@@ -577,7 +519,12 @@ export class SqliteStore {
 
   async getCashSummary() {
     const payRows = this.db
-      .prepare("SELECT method, COALESCE(SUM(amount_idr), 0) AS total FROM payments GROUP BY method")
+      .prepare(
+        `SELECT method,
+                COALESCE(SUM(CASE WHEN kind = 'RETUR_REFUND' THEN -amount_idr ELSE amount_idr END), 0) AS total
+         FROM payments
+         GROUP BY method`
+      )
       .all();
     const byMethod = { TUNAI: 0, QRIS: 0, TRANSFER: 0 };
     let totalCollectedIdr = 0;
@@ -597,7 +544,7 @@ export class SqliteStore {
     };
   }
 
-  #nextCode(table, col, prefix) {
+  #nextCode(table, prefix) {
     const row = this.db.prepare(`SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM ${table}`).get();
     return `${prefix}-${String(row.next_id).padStart(2, "0")}`;
   }
@@ -607,20 +554,6 @@ export class SqliteStore {
       const settings = this.db.prepare("SELECT * FROM store_settings WHERE id = 1").get();
       const materialsRows = this.db.prepare("SELECT * FROM materials").all().map(mapMaterial);
       const materialsById = new Map(materialsRows.map((m) => [m.id, m]));
-
-      const fulfillmentMode = payload.fulfillmentMode || "KIRIM_PROYEK";
-      const paymentPlan = payload.paymentPlan || "TUNAI_LUNAS";
-      if (!["AMBIL_LANGSUNG", "KIRIM_PROYEK"].includes(fulfillmentMode)) {
-        throw new DomainError("Mode pengambilan tidak valid.");
-      }
-      if (!["TUNAI_LUNAS", "DP_PROYEK", "BON_MANDOR"].includes(paymentPlan)) {
-        throw new DomainError("Skema pembayaran tidak valid.");
-      }
-      if (fulfillmentMode === "AMBIL_LANGSUNG" && paymentPlan !== "TUNAI_LUNAS") {
-        throw new DomainError("Pesanan ambil langsung harus lunas di kasir (TUNAI_LUNAS).");
-      }
-
-      const { items, totalIdr } = computeOrderPricing(payload.items, materialsById);
 
       let contractor = null;
       if (payload.contractorId) {
@@ -633,56 +566,18 @@ export class SqliteStore {
         }
       }
 
-      const customerName = String(payload.customerName || contractor?.name || "").trim();
-      const customerPhone = String(payload.customerPhone || contractor?.phone || "").trim();
-      const deliveryAddress = String(
-        payload.deliveryAddress ||
-          (fulfillmentMode === "AMBIL_LANGSUNG" ? "Ambil di Toko" : contractor?.projectArea || "")
-      ).trim();
-
-      if (!customerName || normalizeDigits(customerPhone).length < 6) {
-        throw new DomainError("Nama pelanggan dan nomor HP valid (minimal 6 digit angka) wajib diisi.");
-      }
-      if (fulfillmentMode === "KIRIM_PROYEK" && !deliveryAddress) {
-        throw new DomainError("Alamat kirim proyek wajib diisi.");
-      }
-
-      let initialPaidIdr =
-        paymentPlan === "TUNAI_LUNAS"
-          ? totalIdr
-          : Math.round(Number(payload.initialPaidIdr || 0));
-
-      if (!Number.isInteger(initialPaidIdr) || initialPaidIdr < 0 || initialPaidIdr > totalIdr) {
-        throw new DomainError("Nominal pembayaran awal tidak valid.");
-      }
-
-      if (paymentPlan === "DP_PROYEK") {
-        const minDp = Math.ceil((totalIdr * settings.min_dp_percent) / 100);
-        if (initialPaidIdr < minDp) {
-          throw new DomainError(
-            `Skema DP Proyek mewajibkan DP minimal ${settings.min_dp_percent}% (Rp ${minDp.toLocaleString("id-ID")}).`
-          );
-        }
-      }
-
-      const remainingIdr = totalIdr - initialPaidIdr;
-      if (paymentPlan === "BON_MANDOR" && remainingIdr > 0 && !contractor) {
-        throw new DomainError(
-          "Skema Bon Mandor dengan sisa tagihan wajib ditautkan ke akun Mandor berplafon."
-        );
-      }
-      if (contractor && remainingIdr > 0) {
-        validateCreditLimit({ contractor, unpaidIdr: remainingIdr });
-      }
-
-      const paymentMethod = payload.paymentMethod || "TUNAI";
-      if (initialPaidIdr > 0 && !["TUNAI", "QRIS", "TRANSFER"].includes(paymentMethod)) {
-        throw new DomainError("Metode pembayaran tidak valid.");
-      }
+      const validated = validateOrderCreationInputs({
+        payload,
+        materialsById,
+        contractor,
+        minDpPercent: settings.min_dp_percent,
+        digitsOnly: normalizeDigits,
+      });
 
       const now = new Date().toISOString();
-      const orderCode = this.#nextCode("orders", "order_code", "TB-261201");
-      const status = fulfillmentMode === "AMBIL_LANGSUNG" ? "SELESAI_LUNAS" : "MENUNGGU_KIRIM";
+      const orderCode = this.#nextCode("orders", "TB-261201");
+      const status =
+        validated.fulfillmentMode === "AMBIL_LANGSUNG" ? "SELESAI_LUNAS" : "MENUNGGU_KIRIM";
 
       const orderRes = this.db
         .prepare(
@@ -693,17 +588,17 @@ export class SqliteStore {
         )
         .run(
           orderCode,
-          fulfillmentMode,
-          paymentPlan,
+          validated.fulfillmentMode,
+          validated.paymentPlan,
           contractor ? contractor.id : null,
-          customerName,
-          customerPhone,
-          deliveryAddress,
+          validated.customerName,
+          validated.customerPhone,
+          validated.deliveryAddress,
           String(payload.notes || "").trim(),
           status,
-          totalIdr,
-          initialPaidIdr,
-          remainingIdr,
+          validated.totalIdr,
+          validated.initialPaidIdr,
+          validated.remainingIdr,
           now,
           now
         );
@@ -717,20 +612,28 @@ export class SqliteStore {
       );
 
       let walkInTripId = null;
-      if (fulfillmentMode === "AMBIL_LANGSUNG") {
-        const tripCode = this.#nextCode("delivery_trips", "trip_code", "SJ-261201");
+      if (validated.fulfillmentMode === "AMBIL_LANGSUNG") {
+        const tripCode = this.#nextCode("delivery_trips", "SJ-261201");
         const tripRes = this.db
           .prepare(
             `INSERT INTO delivery_trips
             (trip_code, order_id, driver_name, vehicle_label, recipient_name, note, dispatched_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)`
           )
-          .run(tripCode, orderId, "Ambil Sendiri", "Walk-in Kasir", customerName, "Langsung dibawa", now);
+          .run(
+            tripCode,
+            orderId,
+            "Ambil Sendiri",
+            "Walk-in Kasir",
+            validated.customerName,
+            "Langsung dibawa",
+            now
+          );
         walkInTripId = Number(tripRes.lastInsertRowid);
       }
 
-      for (const it of items) {
-        const deliveredQty = fulfillmentMode === "AMBIL_LANGSUNG" ? it.orderedQty : 0;
+      for (const it of validated.items) {
+        const deliveredQty = validated.fulfillmentMode === "AMBIL_LANGSUNG" ? it.orderedQty : 0;
         const itemRes = insItem.run(
           orderId,
           it.materialId,
@@ -747,12 +650,14 @@ export class SqliteStore {
         );
         const orderItemId = Number(itemRes.lastInsertRowid);
 
-        if (fulfillmentMode === "AMBIL_LANGSUNG") {
+        if (validated.fulfillmentMode === "AMBIL_LANGSUNG") {
           const upd = this.db
             .prepare(
-              "UPDATE materials SET stock_physical = stock_physical - ?, updated_at = ? WHERE id = ? AND (stock_physical - stock_reserved) >= ?"
+              `UPDATE materials
+               SET stock_physical = MAX(0, ROUND(stock_physical - ?, 4)), updated_at = ?
+               WHERE id = ? AND (stock_physical - stock_reserved) >= ?`
             )
-            .run(it.orderedQty, now, it.materialId, it.orderedQty);
+            .run(it.orderedQty, now, it.materialId, it.orderedQty - EPS);
           if (upd.changes !== 1) {
             throw new DomainError(`Gagal memotong stok fisik ${it.materialName}.`);
           }
@@ -773,9 +678,11 @@ export class SqliteStore {
         } else {
           const upd = this.db
             .prepare(
-              "UPDATE materials SET stock_reserved = stock_reserved + ?, updated_at = ? WHERE id = ? AND (stock_physical - stock_reserved) >= ?"
+              `UPDATE materials
+               SET stock_reserved = ROUND(stock_reserved + ?, 4), updated_at = ?
+               WHERE id = ? AND (stock_physical - stock_reserved) >= ?`
             )
-            .run(it.orderedQty, now, it.materialId, it.orderedQty);
+            .run(it.orderedQty, now, it.materialId, it.orderedQty - EPS);
           if (upd.changes !== 1) {
             throw new DomainError(`Gagal mengunci stok terpesan ${it.materialName}.`);
           }
@@ -789,11 +696,11 @@ export class SqliteStore {
         }
       }
 
-      if (initialPaidIdr > 0) {
+      if (validated.initialPaidIdr > 0) {
         const kind =
-          paymentPlan === "TUNAI_LUNAS"
+          validated.paymentPlan === "TUNAI_LUNAS"
             ? "LUNAS_KASIR"
-            : remainingIdr === 0
+            : validated.remainingIdr === 0
               ? "PELUNASAN"
               : "DP";
         this.db
@@ -804,20 +711,22 @@ export class SqliteStore {
           .run(
             orderId,
             contractor ? contractor.id : null,
-            initialPaidIdr,
-            paymentMethod,
+            validated.initialPaidIdr,
+            validated.paymentMethod,
             kind,
             now,
             `Pembayaran awal ${orderCode}`
           );
       }
 
-      if (contractor && remainingIdr > 0) {
+      if (contractor && validated.remainingIdr > 0) {
         this.db
           .prepare(
-            "UPDATE contractors SET outstanding_debt_idr = outstanding_debt_idr + ?, updated_at = ? WHERE id = ? AND (outstanding_debt_idr + ?) <= credit_limit_idr"
+            `UPDATE contractors
+             SET outstanding_debt_idr = outstanding_debt_idr + ?, updated_at = ?
+             WHERE id = ? AND (outstanding_debt_idr + ?) <= credit_limit_idr`
           )
-          .run(remainingIdr, now, contractor.id, remainingIdr);
+          .run(validated.remainingIdr, now, contractor.id, validated.remainingIdr);
       }
 
       const saved = this.db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
@@ -832,7 +741,7 @@ export class SqliteStore {
         this.db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId)
       );
       if (!order) throw new DomainError("Nota tidak ditemukan.", 404);
-      if (order.status === "DIBATALKAN" || order.status === "TERKIRIM_PENUH" || order.status === "SELESAI_LUNAS") {
+      if (["DIBATALKAN", "TERKIRIM_PENUH", "SELESAI_LUNAS"].includes(order.status)) {
         throw new DomainError(`Nota ${order.orderCode} berstatus ${order.status} dan tidak bisa dikirim lagi.`);
       }
       if (!Array.isArray(payload.items) || payload.items.length === 0) {
@@ -866,7 +775,7 @@ export class SqliteStore {
       }
 
       const now = new Date().toISOString();
-      const tripCode = this.#nextCode("delivery_trips", "trip_code", "SJ-261201");
+      const tripCode = this.#nextCode("delivery_trips", "SJ-261201");
       const recipientName = String(payload.recipientName || order.customerName).trim();
 
       const tripRes = this.db
@@ -890,18 +799,18 @@ export class SqliteStore {
         const updMat = this.db
           .prepare(
             `UPDATE materials
-             SET stock_physical = stock_physical - ?,
-                 stock_reserved = MAX(0, stock_reserved - ?),
+             SET stock_physical = MAX(0, ROUND(stock_physical - ?, 4)),
+                 stock_reserved = MAX(0, ROUND(stock_reserved - ?, 4)),
                  updated_at = ?
              WHERE id = ? AND stock_physical >= ?`
           )
-          .run(shipQty, shipQty, now, material.id, shipQty);
+          .run(shipQty, shipQty, now, material.id, shipQty - EPS);
         if (updMat.changes !== 1) {
           throw new DomainError(`Stok fisik ${material.name} tidak mencukupi saat kirim.`);
         }
 
         this.db
-          .prepare("UPDATE order_items SET delivered_qty = delivered_qty + ? WHERE id = ?")
+          .prepare("UPDATE order_items SET delivered_qty = ROUND(delivered_qty + ?, 4) WHERE id = ?")
           .run(shipQty, orderItem.id);
 
         this.db
@@ -981,15 +890,16 @@ export class SqliteStore {
 
       const now = new Date().toISOString();
       this.db
-        .prepare("UPDATE order_items SET returned_qty = returned_qty + ? WHERE id = ?")
+        .prepare("UPDATE order_items SET returned_qty = ROUND(returned_qty + ?, 4) WHERE id = ?")
         .run(returnQty, orderItem.id);
 
       this.db
-        .prepare("UPDATE materials SET stock_physical = stock_physical + ?, updated_at = ? WHERE id = ?")
+        .prepare("UPDATE materials SET stock_physical = ROUND(stock_physical + ?, 4), updated_at = ? WHERE id = ?")
         .run(returnQty, now, material.id);
 
       const newTotalIdr = Math.max(0, order.totalIdr - refundIdr);
       const debtReduction = Math.min(order.remainingIdr, refundIdr);
+      const overpaidRefundIdr = Math.max(0, refundIdr - order.remainingIdr);
       const newRemainingIdr = Math.max(0, order.remainingIdr - refundIdr);
       const newPaidIdr = Math.min(order.paidIdr, newTotalIdr);
 
@@ -1017,6 +927,23 @@ export class SqliteStore {
             "UPDATE contractors SET outstanding_debt_idr = MAX(0, outstanding_debt_idr - ?), updated_at = ? WHERE id = ?"
           )
           .run(debtReduction, now, order.contractorId);
+      }
+
+      if (overpaidRefundIdr > 0) {
+        const lastMethod = order.payments?.[order.payments.length - 1]?.method || "TUNAI";
+        this.db
+          .prepare(
+            `INSERT INTO payments (order_id, contractor_id, amount_idr, method, kind, paid_at, note)
+             VALUES (?, ?, ?, ?, 'RETUR_REFUND', ?, ?)`
+          )
+          .run(
+            order.id,
+            order.contractorId,
+            overpaidRefundIdr,
+            lastMethod,
+            now,
+            `Pengembalian dana retur ${order.orderCode}`
+          );
       }
 
       const note = String(payload.note || "Retur sisa proyek layak jual").trim();
@@ -1116,8 +1043,7 @@ export class SqliteStore {
           "Pembatalan hanya diizinkan pada nota MENUNGGU_KIRIM yang belum pernah dikirim."
         );
       }
-      const anyDelivered = order.items.some((i) => i.deliveredQty > 0);
-      if (anyDelivered) {
+      if (order.items.some((i) => i.deliveredQty > 0)) {
         throw new DomainError("Nota dengan barang sudah dikirim tidak dapat dibatalkan.");
       }
 
@@ -1125,7 +1051,7 @@ export class SqliteStore {
       for (const it of order.items) {
         this.db
           .prepare(
-            "UPDATE materials SET stock_reserved = MAX(0, stock_reserved - ?), updated_at = ? WHERE id = ?"
+            "UPDATE materials SET stock_reserved = MAX(0, ROUND(stock_reserved - ?, 4)), updated_at = ? WHERE id = ?"
           )
           .run(it.orderedQty, now, it.materialId);
         this.db
@@ -1152,8 +1078,27 @@ export class SqliteStore {
           .run(order.remainingIdr, now, order.contractorId);
       }
 
+      if (order.paidIdr > 0) {
+        const lastMethod = order.payments?.[order.payments.length - 1]?.method || "TUNAI";
+        this.db
+          .prepare(
+            `INSERT INTO payments (order_id, contractor_id, amount_idr, method, kind, paid_at, note)
+             VALUES (?, ?, ?, ?, 'RETUR_REFUND', ?, ?)`
+          )
+          .run(
+            order.id,
+            order.contractorId,
+            order.paidIdr,
+            lastMethod,
+            now,
+            `Pengembalian DP nota batal ${order.orderCode}`
+          );
+      }
+
       this.db
-        .prepare("UPDATE orders SET status = 'DIBATALKAN', remaining_idr = 0, updated_at = ? WHERE id = ?")
+        .prepare(
+          "UPDATE orders SET status = 'DIBATALKAN', paid_idr = 0, remaining_idr = 0, updated_at = ? WHERE id = ?"
+        )
         .run(now, order.id);
 
       return this.#hydrateOrder(
@@ -1173,11 +1118,14 @@ export class SqliteStore {
 
       let deltaPhysical = 0;
       if (mode === "RESTOCK_MASUK") {
-        const addQty = normalizeQty(qty, material.allowHalfUnit, `Qty restock ${material.name}`);
-        deltaPhysical = addQty;
+        deltaPhysical = normalizeQty(qty, material.allowHalfUnit, `Qty restock ${material.name}`);
       } else if (mode === "OPNAME") {
-        const targetPhysical = Number(qty);
-        if (!Number.isFinite(targetPhysical) || targetPhysical < material.stockReserved) {
+        const targetPhysical = normalizeOpnameTarget(
+          qty,
+          material.allowHalfUnit,
+          `Stok opname ${material.name}`
+        );
+        if (targetPhysical < material.stockReserved - EPS) {
           throw new DomainError(
             `Stok fisik opname tidak boleh kurang dari stok terpesan (${material.stockReserved} ${material.baseUnit}).`
           );
@@ -1188,7 +1136,7 @@ export class SqliteStore {
       }
 
       this.db
-        .prepare("UPDATE materials SET stock_physical = stock_physical + ?, updated_at = ? WHERE id = ?")
+        .prepare("UPDATE materials SET stock_physical = MAX(0, ROUND(stock_physical + ?, 4)), updated_at = ? WHERE id = ?")
         .run(deltaPhysical, now, material.id);
 
       this.db
@@ -1239,7 +1187,7 @@ export class SqliteStore {
         );
       }
 
-      const code = this.#nextCode("contractors", "code", "MDR");
+      const code = this.#nextCode("contractors", "MDR");
       const res = this.db
         .prepare(
           `INSERT INTO contractors

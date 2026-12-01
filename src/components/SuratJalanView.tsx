@@ -61,6 +61,7 @@ export function SuratJalanView({ orders, initialOrderId, onRefresh }: SuratJalan
 
   useEffect(() => {
     if (!activeOrder) return;
+    setWhatsappPreview("");
     const defaults: Record<number, string> = {};
     for (const it of activeOrder.items) {
       if (it.remainingToDeliver > 0) {

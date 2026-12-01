@@ -110,10 +110,9 @@ export function PinLoginGate({
         </button>
 
         <div className="rounded-lg border border-[#E6E8EA] bg-[#F8FAFC] p-3 text-xs text-[#475569]">
-          <p className="font-semibold text-[#334155]">Info Uji Coba Sandbox Lokal:</p>
+          <p className="font-semibold text-[#334155]">Autentikasi Terproteksi:</p>
           <p className="mt-1">
-            PIN default awal: <span className="font-bold text-[#0F172A]">1234</span> (Staf) atau{" "}
-            <span className="font-bold text-[#0F172A]">2468</span> (Admin). Dapat diubah kapan saja oleh Admin.
+            Sesi staf &amp; pemilik toko dilindungi cookie bertanda tangan dan batas percobaan PIN otomatis. Hubungi Admin toko jika membutuhkan reset PIN.
           </p>
         </div>
       </form>

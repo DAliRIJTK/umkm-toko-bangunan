@@ -1,17 +1,19 @@
 import { MongoClient } from "mongodb";
 import {
   DomainError,
-  computeOrderPricing,
+  normalizeOpnameTarget,
   normalizeQty,
   resolveOrderStatus,
   roundQty,
-  validateCreditLimit,
   validateDeliveryLine,
+  validateOrderCreationInputs,
   validatePaymentAmount,
   validateReturnLine,
 } from "../domain/materialDomain.mjs";
 import { hashPin, normalizeDigits } from "../domain/security.mjs";
 import { buildSeedPayload } from "./seedData.mjs";
+
+const EPS = 1e-6;
 
 export function getMongoSchemaValidators() {
   return {
@@ -33,9 +35,9 @@ export function getMongoSchemaValidators() {
         required: ["id", "sku", "name", "baseUnit", "retailPriceIdr", "stockPhysical", "stockReserved"],
         properties: {
           sku: { bsonType: "string" },
-          retailPriceIdr: { bsonType: "int", minimum: 1 },
-          stockPhysical: { bsonType: ["int", "double"], minimum: 0 },
-          stockReserved: { bsonType: ["int", "double"], minimum: 0 },
+          retailPriceIdr: { bsonType: ["int", "long"], minimum: 1 },
+          stockPhysical: { bsonType: ["int", "long", "double"], minimum: 0 },
+          stockReserved: { bsonType: ["int", "long", "double"], minimum: 0 },
         },
       },
     },
@@ -44,8 +46,8 @@ export function getMongoSchemaValidators() {
         bsonType: "object",
         required: ["id", "code", "name", "creditLimitIdr", "outstandingDebtIdr"],
         properties: {
-          creditLimitIdr: { bsonType: "int", minimum: 0 },
-          outstandingDebtIdr: { bsonType: "int", minimum: 0 },
+          creditLimitIdr: { bsonType: ["int", "long"], minimum: 0 },
+          outstandingDebtIdr: { bsonType: ["int", "long"], minimum: 0 },
         },
       },
     },
@@ -55,9 +57,9 @@ export function getMongoSchemaValidators() {
         required: ["id", "orderCode", "status", "totalIdr", "paidIdr", "remainingIdr"],
         properties: {
           orderCode: { bsonType: "string" },
-          totalIdr: { bsonType: "int", minimum: 0 },
-          paidIdr: { bsonType: "int", minimum: 0 },
-          remainingIdr: { bsonType: "int", minimum: 0 },
+          totalIdr: { bsonType: ["int", "long"], minimum: 0 },
+          paidIdr: { bsonType: ["int", "long"], minimum: 0 },
+          remainingIdr: { bsonType: ["int", "long"], minimum: 0 },
         },
       },
     },
@@ -72,7 +74,7 @@ export function getMongoSchemaValidators() {
         bsonType: "object",
         required: ["id", "orderId", "amountIdr", "method"],
         properties: {
-          amountIdr: { bsonType: "int", minimum: 1 },
+          amountIdr: { bsonType: ["int", "long"], minimum: 1 },
         },
       },
     },
@@ -170,9 +172,13 @@ export class MongoStore {
   }
 
   #decorateMaterial(m) {
+    const stockPhysical = roundQty(m.stockPhysical);
+    const stockReserved = roundQty(m.stockReserved);
     return {
       ...m,
-      stockAvailable: roundQty(m.stockPhysical - m.stockReserved),
+      stockPhysical,
+      stockReserved,
+      stockAvailable: roundQty(Math.max(0, stockPhysical - stockReserved)),
     };
   }
 
@@ -194,7 +200,7 @@ export class MongoStore {
       ...order,
       items: (order.items || []).map((it) => ({
         ...it,
-        remainingToDeliver: roundQty(it.orderedQty - it.deliveredQty - it.returnedQty),
+        remainingToDeliver: roundQty(Math.max(0, it.orderedQty - it.deliveredQty)),
       })),
       trips,
       payments,
@@ -257,8 +263,9 @@ export class MongoStore {
     const byMethod = { TUNAI: 0, QRIS: 0, TRANSFER: 0 };
     let totalCollectedIdr = 0;
     for (const p of pays) {
-      byMethod[p.method] = (byMethod[p.method] || 0) + Number(p.amountIdr);
-      totalCollectedIdr += Number(p.amountIdr);
+      const signed = p.kind === "RETUR_REFUND" ? -Number(p.amountIdr) : Number(p.amountIdr);
+      byMethod[p.method] = (byMethod[p.method] || 0) + signed;
+      totalCollectedIdr += signed;
     }
     const orders = await this.db
       .collection("orders")
@@ -274,10 +281,6 @@ export class MongoStore {
       const materials = await this.db.collection("materials").find({}, { session }).toArray();
       const materialsById = new Map(materials.map((m) => [m.id, m]));
 
-      const fulfillmentMode = payload.fulfillmentMode || "KIRIM_PROYEK";
-      const paymentPlan = payload.paymentPlan || "TUNAI_LUNAS";
-      const { items, totalIdr } = computeOrderPricing(payload.items, materialsById);
-
       let contractor = null;
       if (payload.contractorId) {
         contractor = await this.db
@@ -288,64 +291,47 @@ export class MongoStore {
         }
       }
 
-      const customerName = String(payload.customerName || contractor?.name || "").trim();
-      const customerPhone = String(payload.customerPhone || contractor?.phone || "").trim();
-      const deliveryAddress = String(
-        payload.deliveryAddress ||
-          (fulfillmentMode === "AMBIL_LANGSUNG" ? "Ambil di Toko" : contractor?.projectArea || "")
-      ).trim();
-
-      if (!customerName || normalizeDigits(customerPhone).length < 6) {
-        throw new DomainError("Nama pelanggan dan nomor HP valid (minimal 6 digit angka) wajib diisi.");
-      }
-      if (fulfillmentMode === "KIRIM_PROYEK" && !deliveryAddress) {
-        throw new DomainError("Alamat kirim proyek wajib diisi.");
-      }
-      const initialPaidIdr =
-        paymentPlan === "TUNAI_LUNAS" ? totalIdr : Math.round(Number(payload.initialPaidIdr || 0));
-      if (!Number.isInteger(initialPaidIdr) || initialPaidIdr < 0 || initialPaidIdr > totalIdr) {
-        throw new DomainError("Nominal pembayaran awal tidak valid.");
-      }
-      if (paymentPlan === "DP_PROYEK") {
-        const minDp = Math.ceil((totalIdr * settings.minDpPercent) / 100);
-        if (initialPaidIdr < minDp) {
-          throw new DomainError(`DP minimal ${settings.minDpPercent}% (Rp ${minDp.toLocaleString("id-ID")}).`);
-        }
-      }
-      const remainingIdr = totalIdr - initialPaidIdr;
-      if (paymentPlan === "BON_MANDOR" && remainingIdr > 0 && !contractor) {
-        throw new DomainError("Skema Bon Mandor dengan sisa tagihan wajib memilih akun Mandor.");
-      }
-      if (contractor && remainingIdr > 0) {
-        validateCreditLimit({ contractor, unpaidIdr: remainingIdr });
-      }
+      const validated = validateOrderCreationInputs({
+        payload,
+        materialsById,
+        contractor,
+        minDpPercent: settings.minDpPercent,
+        digitsOnly: normalizeDigits,
+      });
 
       const now = new Date().toISOString();
       const orderId = await this.#nextId("orders", session);
       const orderCode = `TB-261201-${String(orderId).padStart(2, "0")}`;
-      const status = fulfillmentMode === "AMBIL_LANGSUNG" ? "SELESAI_LUNAS" : "MENUNGGU_KIRIM";
+      const status =
+        validated.fulfillmentMode === "AMBIL_LANGSUNG" ? "SELESAI_LUNAS" : "MENUNGGU_KIRIM";
 
       const orderItems = [];
-      let nextItemId = (await this.#nextId("orders", session)) * 100;
-      for (const it of items) {
+      let nextItemId = orderId * 100;
+      for (const it of validated.items) {
         nextItemId += 1;
         orderItems.push({
           id: nextItemId,
           orderId,
           ...it,
-          deliveredQty: fulfillmentMode === "AMBIL_LANGSUNG" ? it.orderedQty : 0,
+          deliveredQty: validated.fulfillmentMode === "AMBIL_LANGSUNG" ? it.orderedQty : 0,
           returnedQty: 0,
         });
-        const updateField =
-          fulfillmentMode === "AMBIL_LANGSUNG"
-            ? { $inc: { stockPhysical: -it.orderedQty }, $set: { updatedAt: now } }
-            : { $inc: { stockReserved: it.orderedQty }, $set: { updatedAt: now } };
+        const mat = materialsById.get(it.materialId);
+        const nextPhys =
+          validated.fulfillmentMode === "AMBIL_LANGSUNG"
+            ? Math.max(0, roundQty(mat.stockPhysical - it.orderedQty))
+            : mat.stockPhysical;
+        const nextRes =
+          validated.fulfillmentMode === "AMBIL_LANGSUNG"
+            ? mat.stockReserved
+            : roundQty(mat.stockReserved + it.orderedQty);
+
         const res = await this.db.collection("materials").updateOne(
           {
             id: it.materialId,
-            $expr: { $gte: [{ $subtract: ["$stockPhysical", "$stockReserved"] }, it.orderedQty] },
+            $expr: { $gte: [{ $subtract: ["$stockPhysical", "$stockReserved"] }, it.orderedQty - EPS] },
           },
-          updateField,
+          { $set: { stockPhysical: nextPhys, stockReserved: nextRes, updatedAt: now } },
           { session }
         );
         if (res.modifiedCount !== 1) {
@@ -356,33 +342,33 @@ export class MongoStore {
       const orderDoc = {
         id: orderId,
         orderCode,
-        fulfillmentMode,
-        paymentPlan,
+        fulfillmentMode: validated.fulfillmentMode,
+        paymentPlan: validated.paymentPlan,
         contractorId: contractor ? contractor.id : null,
-        customerName,
-        customerPhone,
-        deliveryAddress,
+        customerName: validated.customerName,
+        customerPhone: validated.customerPhone,
+        deliveryAddress: validated.deliveryAddress,
         notes: String(payload.notes || "").trim(),
         status,
-        totalIdr,
-        paidIdr: initialPaidIdr,
-        remainingIdr,
+        totalIdr: validated.totalIdr,
+        paidIdr: validated.initialPaidIdr,
+        remainingIdr: validated.remainingIdr,
         items: orderItems,
         createdAt: now,
         updatedAt: now,
       };
       await this.db.collection("orders").insertOne(orderDoc, { session });
 
-      if (contractor && remainingIdr > 0) {
+      if (contractor && validated.remainingIdr > 0) {
         await this.db.collection("contractors").updateOne(
           { id: contractor.id },
-          { $inc: { outstandingDebtIdr: remainingIdr }, $set: { updatedAt: now } },
+          { $inc: { outstandingDebtIdr: validated.remainingIdr }, $set: { updatedAt: now } },
           { session }
         );
       }
 
       let tripId = null;
-      if (fulfillmentMode === "AMBIL_LANGSUNG") {
+      if (validated.fulfillmentMode === "AMBIL_LANGSUNG") {
         tripId = await this.#nextId("delivery_trips", session);
         await this.db.collection("delivery_trips").insertOne(
           {
@@ -391,7 +377,7 @@ export class MongoStore {
             orderId,
             driverName: "Ambil Sendiri",
             vehicleLabel: "Walk-in Kasir",
-            recipientName: customerName,
+            recipientName: validated.customerName,
             note: "Langsung dibawa",
             dispatchedAt: now,
             items: orderItems.map((it) => ({
@@ -406,16 +392,21 @@ export class MongoStore {
         );
       }
 
-      if (initialPaidIdr > 0) {
+      if (validated.initialPaidIdr > 0) {
         const payId = await this.#nextId("payments", session);
         await this.db.collection("payments").insertOne(
           {
             id: payId,
             orderId,
             contractorId: contractor ? contractor.id : null,
-            amountIdr: initialPaidIdr,
-            method: payload.paymentMethod || "TUNAI",
-            kind: paymentPlan === "TUNAI_LUNAS" ? "LUNAS_KASIR" : remainingIdr === 0 ? "PELUNASAN" : "DP",
+            amountIdr: validated.initialPaidIdr,
+            method: validated.paymentMethod,
+            kind:
+              validated.paymentPlan === "TUNAI_LUNAS"
+                ? "LUNAS_KASIR"
+                : validated.remainingIdr === 0
+                  ? "PELUNASAN"
+                  : "DP",
             paidAt: now,
             note: `Pembayaran awal ${orderCode}`,
           },
@@ -431,9 +422,9 @@ export class MongoStore {
             materialId: it.materialId,
             orderId,
             tripId,
-            deltaPhysical: fulfillmentMode === "AMBIL_LANGSUNG" ? -it.orderedQty : 0,
-            deltaReserved: fulfillmentMode === "AMBIL_LANGSUNG" ? 0 : it.orderedQty,
-            reason: fulfillmentMode === "AMBIL_LANGSUNG" ? "AMBIL_LANGSUNG" : "RESERVE_ORDER",
+            deltaPhysical: validated.fulfillmentMode === "AMBIL_LANGSUNG" ? -it.orderedQty : 0,
+            deltaReserved: validated.fulfillmentMode === "AMBIL_LANGSUNG" ? 0 : it.orderedQty,
+            reason: validated.fulfillmentMode === "AMBIL_LANGSUNG" ? "AMBIL_LANGSUNG" : "RESERVE_ORDER",
             actorRole,
             note: `${orderCode}`,
             createdAt: now,
@@ -455,15 +446,30 @@ export class MongoStore {
       if (["DIBATALKAN", "TERKIRIM_PENUH", "SELESAI_LUNAS"].includes(order.status)) {
         throw new DomainError(`Nota ${order.orderCode} tidak menerima kiriman baru.`);
       }
+      if (!Array.isArray(payload.items) || payload.items.length === 0) {
+        throw new DomainError("Pilih minimal 1 item material untuk Surat Jalan.");
+      }
+      const driverName = String(payload.driverName || "").trim();
+      const vehicleLabel = String(payload.vehicleLabel || "").trim();
+      if (!driverName || !vehicleLabel) {
+        throw new DomainError("Nama sopir dan kendaraan armada wajib diisi.");
+      }
+
       const itemMap = new Map(order.items.map((i) => [i.id, i]));
+      const seenIds = new Set();
       const now = new Date().toISOString();
       const tripId = await this.#nextId("delivery_trips", session);
       const tripCode = `SJ-261201-${String(tripId).padStart(2, "0")}`;
       const tripItems = [];
       let ledgerId = await this.#nextId("stock_ledgers", session);
 
-      for (const line of payload.items || []) {
-        const orderItem = itemMap.get(Number(line.orderItemId));
+      for (const line of payload.items) {
+        const orderItemId = Number(line.orderItemId);
+        if (seenIds.has(orderItemId)) {
+          throw new DomainError("Baris item duplikat pada Surat Jalan.");
+        }
+        seenIds.add(orderItemId);
+        const orderItem = itemMap.get(orderItemId);
         if (!orderItem) throw new DomainError("Item nota tidak ditemukan.");
         const material = await this.db
           .collection("materials")
@@ -471,9 +477,11 @@ export class MongoStore {
         const shipQty = validateDeliveryLine({ orderItem, material, shipQty: line.shipQty });
         orderItem.deliveredQty = roundQty(orderItem.deliveredQty + shipQty);
 
+        const nextPhys = Math.max(0, roundQty(material.stockPhysical - shipQty));
+        const nextRes = Math.max(0, roundQty(material.stockReserved - shipQty));
         const upd = await this.db.collection("materials").updateOne(
-          { id: material.id, stockPhysical: { $gte: shipQty } },
-          { $inc: { stockPhysical: -shipQty, stockReserved: -shipQty }, $set: { updatedAt: now } },
+          { id: material.id, stockPhysical: { $gte: shipQty - EPS } },
+          { $set: { stockPhysical: nextPhys, stockReserved: nextRes, updatedAt: now } },
           { session }
         );
         if (upd.modifiedCount !== 1) throw new DomainError(`Stok fisik ${material.name} kurang.`);
@@ -506,8 +514,8 @@ export class MongoStore {
         id: tripId,
         tripCode,
         orderId: order.id,
-        driverName: String(payload.driverName || "").trim(),
-        vehicleLabel: String(payload.vehicleLabel || "").trim(),
+        driverName,
+        vehicleLabel,
         recipientName: String(payload.recipientName || order.customerName).trim(),
         note: String(payload.note || "").trim(),
         dispatchedAt: now,
@@ -535,6 +543,9 @@ export class MongoStore {
         .collection("orders")
         .findOne({ id: Number(payload.orderId) }, { session });
       if (!order) throw new DomainError("Nota tidak ditemukan.", 404);
+      if (order.status === "DIBATALKAN") {
+        throw new DomainError("Nota yang sudah dibatalkan tidak bisa diretur.");
+      }
       const orderItem = order.items.find((i) => i.id === Number(payload.orderItemId));
       if (!orderItem) throw new DomainError("Item nota tidak ditemukan.");
       const material = await this.db
@@ -550,6 +561,7 @@ export class MongoStore {
       orderItem.returnedQty = roundQty(orderItem.returnedQty + returnQty);
       const newTotal = Math.max(0, order.totalIdr - refundIdr);
       const debtReduction = Math.min(order.remainingIdr, refundIdr);
+      const overpaidRefundIdr = Math.max(0, refundIdr - order.remainingIdr);
       const newRemaining = Math.max(0, order.remainingIdr - refundIdr);
       const newPaid = Math.min(order.paidIdr, newTotal);
       order.totalIdr = newTotal;
@@ -564,13 +576,29 @@ export class MongoStore {
 
       await this.db.collection("materials").updateOne(
         { id: material.id },
-        { $inc: { stockPhysical: returnQty }, $set: { updatedAt: now } },
+        { $set: { stockPhysical: roundQty(material.stockPhysical + returnQty), updatedAt: now } },
         { session }
       );
       if (order.contractorId && debtReduction > 0) {
         await this.db.collection("contractors").updateOne(
           { id: order.contractorId },
           { $inc: { outstandingDebtIdr: -debtReduction }, $set: { updatedAt: now } },
+          { session }
+        );
+      }
+      if (overpaidRefundIdr > 0) {
+        const payId = await this.#nextId("payments", session);
+        await this.db.collection("payments").insertOne(
+          {
+            id: payId,
+            orderId: order.id,
+            contractorId: order.contractorId,
+            amountIdr: overpaidRefundIdr,
+            method: "TUNAI",
+            kind: "RETUR_REFUND",
+            paidAt: now,
+            note: `Pengembalian dana retur ${order.orderCode}`,
+          },
           { session }
         );
       }
@@ -601,6 +629,13 @@ export class MongoStore {
         .collection("orders")
         .findOne({ id: Number(payload.orderId) }, { session });
       if (!order) throw new DomainError("Nota tidak ditemukan.", 404);
+      if (order.status === "DIBATALKAN") {
+        throw new DomainError("Nota yang sudah dibatalkan tidak bisa dibayar.");
+      }
+      const method = payload.method || "TUNAI";
+      if (!["TUNAI", "QRIS", "TRANSFER"].includes(method)) {
+        throw new DomainError("Metode pembayaran harus TUNAI, QRIS, atau TRANSFER.");
+      }
       const amountIdr = validatePaymentAmount({
         amountIdr: Number(payload.amountIdr),
         remainingIdr: order.remainingIdr,
@@ -622,7 +657,7 @@ export class MongoStore {
           orderId: order.id,
           contractorId: order.contractorId,
           amountIdr,
-          method: payload.method || "TUNAI",
+          method,
           kind: order.remainingIdr === 0 ? "PELUNASAN" : "CICILAN_BON",
           paidAt: now,
           note: String(payload.note || ""),
@@ -651,9 +686,10 @@ export class MongoStore {
       const now = new Date().toISOString();
       let ledgerId = await this.#nextId("stock_ledgers", session);
       for (const it of order.items) {
+        const mat = await this.db.collection("materials").findOne({ id: it.materialId }, { session });
         await this.db.collection("materials").updateOne(
           { id: it.materialId },
-          { $inc: { stockReserved: -it.orderedQty }, $set: { updatedAt: now } },
+          { $set: { stockReserved: Math.max(0, roundQty(mat.stockReserved - it.orderedQty)), updatedAt: now } },
           { session }
         );
         await this.db.collection("stock_ledgers").insertOne(
@@ -679,7 +715,24 @@ export class MongoStore {
           { session }
         );
       }
+      if (order.paidIdr > 0) {
+        const payId = await this.#nextId("payments", session);
+        await this.db.collection("payments").insertOne(
+          {
+            id: payId,
+            orderId: order.id,
+            contractorId: order.contractorId,
+            amountIdr: order.paidIdr,
+            method: "TUNAI",
+            kind: "RETUR_REFUND",
+            paidAt: now,
+            note: `Pengembalian DP nota batal ${order.orderCode}`,
+          },
+          { session }
+        );
+      }
       order.status = "DIBATALKAN";
+      order.paidIdr = 0;
       order.remainingIdr = 0;
       order.updatedAt = now;
       await this.db.collection("orders").updateOne({ id: order.id }, { $set: order }, { session });
@@ -693,17 +746,24 @@ export class MongoStore {
         .collection("materials")
         .findOne({ id: Number(materialId) }, { session });
       if (!material) throw new DomainError("Material tidak ditemukan.", 404);
-      const deltaPhysical =
-        mode === "RESTOCK_MASUK"
-          ? normalizeQty(qty, material.allowHalfUnit, `Qty ${material.name}`)
-          : roundQty(Number(qty) - material.stockPhysical);
-      if (material.stockPhysical + deltaPhysical < material.stockReserved) {
-        throw new DomainError("Stok fisik tidak boleh kurang dari stok terpesan.");
+      let deltaPhysical = 0;
+      if (mode === "RESTOCK_MASUK") {
+        deltaPhysical = normalizeQty(qty, material.allowHalfUnit, `Qty ${material.name}`);
+      } else if (mode === "OPNAME") {
+        const target = normalizeOpnameTarget(qty, material.allowHalfUnit, `Stok opname ${material.name}`);
+        if (target < material.stockReserved - EPS) {
+          throw new DomainError("Stok fisik tidak boleh kurang dari stok terpesan.");
+        }
+        deltaPhysical = roundQty(target - material.stockPhysical);
+      } else {
+        throw new DomainError("Mode mutasi stok tidak valid.");
       }
+
       const now = new Date().toISOString();
+      const nextPhys = Math.max(0, roundQty(material.stockPhysical + deltaPhysical));
       await this.db.collection("materials").updateOne(
         { id: material.id },
-        { $inc: { stockPhysical: deltaPhysical }, $set: { updatedAt: now } },
+        { $set: { stockPhysical: nextPhys, updatedAt: now } },
         { session }
       );
       const ledgerId = await this.#nextId("stock_ledgers", session);
@@ -722,7 +782,8 @@ export class MongoStore {
         },
         { session }
       );
-      return this.getMaterialById(material.id);
+      const updated = await this.db.collection("materials").findOne({ id: material.id }, { session });
+      return this.#decorateMaterial(updated);
     });
   }
 
@@ -764,6 +825,9 @@ export class MongoStore {
   }
 
   async updatePin({ role, newPin }) {
+    if (role !== "STAFF" && role !== "ADMIN") {
+      throw new DomainError("Role PIN harus STAFF atau ADMIN.");
+    }
     const { salt, hash } = hashPin(newPin);
     const now = new Date().toISOString();
     const fields =

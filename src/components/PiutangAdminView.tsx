@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
 import { formatDateTimeId, formatIdr, formatQty } from "../lib/format";
 import type { CashSummary, Contractor, Material, StaffRole, StockLedger } from "../types";
@@ -34,6 +34,7 @@ export function PiutangAdminView({
   const [restockQty, setRestockQty] = useState("20");
   const [restockNote, setRestockNote] = useState("Barang masuk distributor");
 
+  const [editingMandorId, setEditingMandorId] = useState<number | null>(null);
   const [newMandorName, setNewMandorName] = useState("");
   const [newMandorPhone, setNewMandorPhone] = useState("");
   const [newMandorArea, setNewMandorArea] = useState("");
@@ -42,6 +43,28 @@ export function PiutangAdminView({
   const [pinRole, setPinRole] = useState<StaffRole>("STAFF");
   const [newPin, setNewPin] = useState("");
   const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!restockMatId && materials[0]) {
+      setRestockMatId(String(materials[0].id));
+    }
+  }, [materials, restockMatId]);
+
+  function startEditContractor(c: Contractor) {
+    setEditingMandorId(c.id);
+    setNewMandorName(c.name);
+    setNewMandorPhone(c.phone);
+    setNewMandorArea(c.projectArea);
+    setNewMandorLimit(String(c.creditLimitIdr));
+  }
+
+  function resetContractorForm() {
+    setEditingMandorId(null);
+    setNewMandorName("");
+    setNewMandorPhone("");
+    setNewMandorArea("");
+    setNewMandorLimit("7000000");
+  }
 
   async function copyInvoice(contractor: Contractor) {
     if (!contractor.whatsappText) return;
@@ -79,14 +102,13 @@ export function PiutangAdminView({
     setMsg(null);
     try {
       const res = await api.upsertContractor({
+        id: editingMandorId ?? undefined,
         name: newMandorName.trim(),
         phone: newMandorPhone.trim(),
         projectArea: newMandorArea.trim(),
         creditLimitIdr: Math.round(Number(newMandorLimit)),
       });
-      setNewMandorName("");
-      setNewMandorPhone("");
-      setNewMandorArea("");
+      resetContractorForm();
       setMsg({ kind: "ok", text: `Akun Mandor ${res.contractor.name} (${res.contractor.code}) disimpan.` });
       await onRefresh();
     } catch (err) {
@@ -301,7 +323,43 @@ export function PiutangAdminView({
             </form>
 
             <form onSubmit={handleAddContractor} className="space-y-3 rounded-xl border border-[#E6E8EA] bg-white p-5">
-              <h2 className="text-base font-bold text-[#0F172A]">Tambah Akun Mandor Baru</h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-bold text-[#0F172A]">
+                  {editingMandorId ? "Ubah Plafon & Data Mandor" : "Tambah / Ubah Akun Mandor"}
+                </h2>
+                {editingMandorId && (
+                  <button
+                    type="button"
+                    onClick={resetContractorForm}
+                    className="text-xs font-semibold text-[#334155] underline"
+                  >
+                    Batal Ubah
+                  </button>
+                )}
+              </div>
+              <div>
+                <label htmlFor="adm-pick-mdr" className="block text-xs font-semibold text-[#334155]">
+                  Pilih Mandor untuk Diedit (Opsional)
+                </label>
+                <select
+                  id="adm-pick-mdr"
+                  value={editingMandorId ?? ""}
+                  onChange={(e) => {
+                    const id = Number(e.target.value);
+                    const found = contractors.find((c) => c.id === id);
+                    if (found) startEditContractor(found);
+                    else resetContractorForm();
+                  }}
+                  className="mt-1 min-h-[44px] w-full rounded-lg border border-[#CBD5E1] px-3 text-sm"
+                >
+                  <option value="">+ Tambah Mandor Baru</option>
+                  {contractors.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      Edit: {c.name} (Plafon {formatIdr(c.creditLimitIdr)})
+                    </option>
+                  ))}
+                </select>
+              </div>
               <div>
                 <label htmlFor="mdr-name" className="block text-xs font-semibold text-[#334155]">
                   Nama Mandor

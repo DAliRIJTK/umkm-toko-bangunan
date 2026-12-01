@@ -263,7 +263,11 @@ export function TrackingView({ initialCode }: TrackingViewProps) {
               <h3 className="text-lg font-bold text-[#0F172A]">Riwayat Surat Jalan</h3>
             </div>
 
-            {result.order.status === "MENUNGGU_KIRIM" || result.trips.length === 0 ? (
+            {result.order.status === "DIBATALKAN" ? (
+              <div className="rounded-lg border border-red-200 bg-red-50 p-5 text-sm text-red-700">
+                Nota ini telah dibatalkan sebelum pengiriman armada dilakukan.
+              </div>
+            ) : result.order.status === "MENUNGGU_KIRIM" || result.trips.length === 0 ? (
               <div className="rounded-lg border border-[#E6E8EA] bg-[#F8FAFC] p-5 text-sm text-[#334155]">
                 Pesanan sedang disiapkan di gudang. Surat Jalan akan muncul di sini segera setelah
                 armada pikap berangkat.

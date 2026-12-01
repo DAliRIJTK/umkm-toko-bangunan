@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createStore } from "./db/storeFactory.mjs";
 import { DomainError, calculateCoverageEstimate } from "./domain/materialDomain.mjs";
 import {
@@ -48,8 +48,13 @@ function parseCookies(header) {
     const idx = part.indexOf("=");
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
-    const v = part.slice(idx + 1).trim();
-    if (k) map[k] = decodeURIComponent(v);
+    const rawVal = part.slice(idx + 1).trim();
+    if (!k) continue;
+    try {
+      map[k] = decodeURIComponent(rawVal);
+    } catch {
+      // Ignore malformed percent-encoding instead of crashing request
+    }
   }
   return map;
 }
@@ -79,6 +84,7 @@ async function readJsonBody(req, maxBytes = 256 * 1024) {
 export function createApiServer(options = {}) {
   const store = options.store;
   const limiter = options.limiter ?? new RateLimiter();
+  const trackLimiter = new RateLimiter(15, 15 * 60 * 1000);
   return createServer(async (req, res) => {
     try {
       const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -129,6 +135,13 @@ export function createApiServer(options = {}) {
       }
 
       if (pathname === "/api/track" && method === "GET") {
+        const ip = req.socket.remoteAddress || "local";
+        const trackGate = trackLimiter.check(`track:${ip}`);
+        if (!trackGate.allowed) {
+          return sendJson(res, 429, {
+            error: `Terlalu banyak percobaan pelacakan. Coba lagi dalam ${trackGate.retryAfterSec} detik.`,
+          });
+        }
         const code = url.searchParams.get("code") || "";
         const phoneLast4 = url.searchParams.get("phoneLast4") || "";
         if (!code.trim() || !/^\d{4}$/.test(phoneLast4.trim())) {
@@ -138,10 +151,12 @@ export function createApiServer(options = {}) {
         }
         const order = await store.findOrderByCode(code);
         if (!order || !verifyPhoneLast4(order.customerPhone, phoneLast4)) {
+          trackLimiter.recordFailure(`track:${ip}`);
           return sendJson(res, 404, {
             error: "Nota tidak ditemukan atau 4 digit terakhir nomor HP tidak cocok.",
           });
         }
+        trackLimiter.reset(`track:${ip}`);
         return sendJson(res, 200, {
           order: {
             orderCode: order.orderCode,
@@ -295,14 +310,15 @@ export function createApiServer(options = {}) {
             const activeOrders = orders.filter(
               (o) => o.contractorId === c.id && o.status !== "DIBATALKAN" && o.remainingIdr > 0
             );
-            const firstUnpaid = activeOrders[0];
-            const whatsappText = firstUnpaid
+            const sumTotal = activeOrders.reduce((acc, o) => acc + Number(o.totalIdr || 0), 0);
+            const sumPaid = activeOrders.reduce((acc, o) => acc + Number(o.paidIdr || 0), 0);
+            const whatsappText = activeOrders.length
               ? formatContractorInvoiceWhatsapp({
                   storeName: settings.storeName,
                   contractorName: c.name,
-                  orderCode: firstUnpaid.orderCode,
-                  totalIdr: firstUnpaid.totalIdr,
-                  paidIdr: firstUnpaid.paidIdr,
+                  orderCode: activeOrders.map((o) => o.orderCode).join(", "),
+                  totalIdr: sumTotal,
+                  paidIdr: sumPaid,
                   remainingIdr: c.outstandingDebtIdr,
                 })
               : "";
@@ -378,8 +394,8 @@ export function createApiServer(options = {}) {
 }
 
 const isEntrypoint =
-  process.argv[1] &&
-  import.meta.url === `file:///${process.argv[1].replace(/\\/g, "/")}`;
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isEntrypoint) {
   const PORT = Number(process.env.PORT || 3001);

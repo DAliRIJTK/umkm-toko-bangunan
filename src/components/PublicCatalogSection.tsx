@@ -142,7 +142,7 @@ export function PublicCatalogSection({
             </p>
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-[#E6E8EA] bg-[#F8FAFC] px-4 py-3 text-sm font-medium text-[#334155]">
-              <span>6 SKU Aktif · Konversi Luas m² Otomatis · Surat Jalan Bertahap</span>
+              <span>{materials.length} SKU Aktif · Konversi Luas m² Otomatis · Surat Jalan Bertahap</span>
             </div>
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -289,7 +289,7 @@ export function PublicCatalogSection({
 
               <button
                 type="submit"
-                disabled={calcLoading || calculableMaterials.length === 0 || Boolean(liveValidationMessage)}
+                disabled={calcLoading || calculableMaterials.length === 0}
                 className="inline-flex min-h-[44px] w-full items-center justify-center rounded-lg bg-[#334155] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#1E293B] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {calcLoading ? "Menghitung..." : "Hitung Estimasi"}
@@ -442,7 +442,11 @@ export function PublicCatalogSection({
                       <div
                         className={`inline-flex items-center rounded-md border px-2.5 py-1 text-xs font-semibold tabular-nums ${stockBadgeClass}`}
                       >
-                        Tersedia: {formatQty(m.stockAvailable, m.baseUnit)}
+                        {m.stockAvailable <= 0
+                          ? "Habis"
+                          : m.stockAvailable <= m.minAlertStock
+                            ? `Menipis: ${formatQty(m.stockAvailable, m.baseUnit)}`
+                            : `Tersedia: ${formatQty(m.stockAvailable, m.baseUnit)}`}
                       </div>
                       <div className="text-xs tabular-nums text-[#334155]">
                         Fisik: {m.stockPhysical} · Terpesan: {m.stockReserved}
@@ -477,10 +481,11 @@ export function PublicCatalogSection({
 
                     <button
                       type="button"
+                      disabled={m.stockAvailable <= 0}
                       onClick={() => onQuickOrderMaterial(m.id, 1)}
-                      className="inline-flex min-h-[44px] w-full items-center justify-center rounded-lg bg-[#047857] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#065F46]"
+                      className="inline-flex min-h-[44px] w-full items-center justify-center rounded-lg bg-[#047857] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#065F46] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
                     >
-                      Pesan di Kasir
+                      {m.stockAvailable <= 0 ? "Stok Habis" : "Pesan di Kasir"}
                     </button>
                   </div>
                 </article>

@@ -30,6 +30,15 @@ export function normalizeQty(rawQty, allowHalfUnit = false, label = "Jumlah") {
   return Math.round(doubled) / 2;
 }
 
+export function normalizeOpnameTarget(rawQty, allowHalfUnit = false, label = "Stok opname") {
+  const qty = Number(rawQty);
+  if (!Number.isFinite(qty) || qty < 0) {
+    throw new DomainError(`${label} harus berupa angka >= 0.`);
+  }
+  if (qty === 0) return 0;
+  return normalizeQty(qty, allowHalfUnit, label);
+}
+
 export function calculateCoverageEstimate({
   material,
   lengthM,
@@ -137,6 +146,88 @@ export function validateCreditLimit({ contractor, unpaidIdr }) {
   }
 }
 
+export function validateOrderCreationInputs({
+  payload,
+  materialsById,
+  contractor,
+  minDpPercent,
+  digitsOnly,
+}) {
+  const fulfillmentMode = payload.fulfillmentMode || "KIRIM_PROYEK";
+  const paymentPlan = payload.paymentPlan || "TUNAI_LUNAS";
+  if (!["AMBIL_LANGSUNG", "KIRIM_PROYEK"].includes(fulfillmentMode)) {
+    throw new DomainError("Mode pengambilan tidak valid.");
+  }
+  if (!["TUNAI_LUNAS", "DP_PROYEK", "BON_MANDOR"].includes(paymentPlan)) {
+    throw new DomainError("Skema pembayaran tidak valid.");
+  }
+  if (fulfillmentMode === "AMBIL_LANGSUNG" && paymentPlan !== "TUNAI_LUNAS") {
+    throw new DomainError("Pesanan ambil langsung harus lunas di kasir (TUNAI_LUNAS).");
+  }
+
+  const { items, totalIdr } = computeOrderPricing(payload.items, materialsById);
+
+  const customerName = String(payload.customerName || contractor?.name || "").trim();
+  const customerPhone = String(payload.customerPhone || contractor?.phone || "").trim();
+  const deliveryAddress = String(
+    payload.deliveryAddress ||
+      (fulfillmentMode === "AMBIL_LANGSUNG" ? "Ambil di Toko" : contractor?.projectArea || "")
+  ).trim();
+
+  if (!customerName || digitsOnly(customerPhone).length < 6) {
+    throw new DomainError("Nama pelanggan dan nomor HP valid (minimal 6 digit angka) wajib diisi.");
+  }
+  if (fulfillmentMode === "KIRIM_PROYEK" && !deliveryAddress) {
+    throw new DomainError("Alamat kirim proyek wajib diisi.");
+  }
+
+  const initialPaidIdr =
+    paymentPlan === "TUNAI_LUNAS"
+      ? totalIdr
+      : Math.round(Number(payload.initialPaidIdr || 0));
+
+  if (!Number.isInteger(initialPaidIdr) || initialPaidIdr < 0 || initialPaidIdr > totalIdr) {
+    throw new DomainError("Nominal pembayaran awal tidak valid.");
+  }
+
+  if (paymentPlan === "DP_PROYEK") {
+    const minDp = Math.ceil((totalIdr * minDpPercent) / 100);
+    if (initialPaidIdr < minDp) {
+      throw new DomainError(
+        `Skema DP Proyek mewajibkan DP minimal ${minDpPercent}% (Rp ${minDp.toLocaleString("id-ID")}).`
+      );
+    }
+  }
+
+  const remainingIdr = totalIdr - initialPaidIdr;
+  if (paymentPlan === "BON_MANDOR" && remainingIdr > 0 && !contractor) {
+    throw new DomainError(
+      "Skema Bon Mandor dengan sisa tagihan wajib ditautkan ke akun Mandor berplafon."
+    );
+  }
+  if (contractor && remainingIdr > 0) {
+    validateCreditLimit({ contractor, unpaidIdr: remainingIdr });
+  }
+
+  const paymentMethod = payload.paymentMethod || "TUNAI";
+  if (initialPaidIdr > 0 && !["TUNAI", "QRIS", "TRANSFER"].includes(paymentMethod)) {
+    throw new DomainError("Metode pembayaran tidak valid.");
+  }
+
+  return {
+    fulfillmentMode,
+    paymentPlan,
+    paymentMethod,
+    customerName,
+    customerPhone,
+    deliveryAddress,
+    items,
+    totalIdr,
+    initialPaidIdr,
+    remainingIdr,
+  };
+}
+
 export function validateDeliveryLine({ orderItem, material, shipQty }) {
   const normalizedQty = normalizeQty(
     shipQty,
@@ -144,7 +235,7 @@ export function validateDeliveryLine({ orderItem, material, shipQty }) {
     `Qty kirim ${orderItem.materialName}`
   );
   const remainingToDeliver = roundQty(
-    orderItem.orderedQty - orderItem.deliveredQty - orderItem.returnedQty
+    Math.max(0, Number(orderItem.orderedQty) - Number(orderItem.deliveredQty))
   );
   if (normalizedQty > remainingToDeliver + EPS) {
     throw new DomainError(
@@ -202,10 +293,9 @@ export function resolveOrderStatus({ items, remainingIdr, currentStatus = "MENUN
 
   for (const item of items) {
     const delivered = Number(item.deliveredQty || 0);
-    const returned = Number(item.returnedQty || 0);
     const ordered = Number(item.orderedQty || 0);
     totalDelivered += delivered;
-    totalRemaining += Math.max(0, ordered - delivered - returned);
+    totalRemaining += Math.max(0, ordered - delivered);
   }
 
   if (totalRemaining <= EPS) {

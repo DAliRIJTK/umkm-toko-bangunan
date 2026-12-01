@@ -290,6 +290,7 @@ export function App() {
 
             {needsAuth && !auth.authenticated && (
               <PinLoginGate
+                key={route}
                 requiredRole={route === "ADMIN" ? "ADMIN" : "STAFF"}
                 currentAuth={auth}
                 onAuthenticated={(nextAuth) => setAuth(nextAuth)}
